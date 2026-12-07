@@ -60,10 +60,18 @@ export function toEmployeeView(row: EmployeeRow, includeSensitive: boolean): Emp
     view.sensitive = {
       nationalId: row.nationalId,
       bankAccount: row.bankAccount,
-      salary: row.salary?.toString() ?? null,
+      salary: formatSalary(row.salary),
     };
   }
   return view;
+}
+
+/**
+ * Annual salary as text with two decimal places. Decimal.toString() drops trailing zeros
+ * (75000.00 becomes "75000"), so toFixed(2) keeps the scale the database stores.
+ */
+function formatSalary(salary: { toFixed(dp: number): string } | null): string | null {
+  return salary?.toFixed(2) ?? null;
 }
 
 /** Plain values of an employee, used for audit diffs. Sensitive fields are redacted by the audit layer. */
@@ -79,7 +87,7 @@ export function employeeSnapshot(row: {
   managerId: string | null;
   nationalId: string | null;
   bankAccount: string | null;
-  salary: { toString(): string } | null;
+  salary: { toFixed(dp: number): string } | null;
 }): Record<string, unknown> {
   return {
     firstName: row.firstName,
@@ -93,6 +101,6 @@ export function employeeSnapshot(row: {
     managerId: row.managerId,
     nationalId: row.nationalId,
     bankAccount: row.bankAccount,
-    salary: row.salary?.toString() ?? null,
+    salary: formatSalary(row.salary),
   };
 }

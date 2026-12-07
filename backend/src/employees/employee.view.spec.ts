@@ -15,7 +15,8 @@ const row = {
   manager: null,
   nationalId: 'NID-SECRET-1',
   bankAccount: 'BANK-SECRET-1',
-  salary: { toString: () => '95000.00' },
+  // Mirrors Prisma's Decimal: toFixed keeps two decimal places
+  salary: { toFixed: (dp: number) => (95000).toFixed(dp) },
 } as unknown as EmployeeRow;
 
 describe('toEmployeeView', () => {
