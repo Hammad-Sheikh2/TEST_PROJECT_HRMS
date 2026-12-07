@@ -1,4 +1,4 @@
-import type { Role } from '../generated/prisma/client';
+import type { Role } from '../database/entities/enums';
 
 /**
  * The signed-in account as the API sees it.

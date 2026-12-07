@@ -1,14 +1,20 @@
-import type { Prisma } from '../generated/prisma/client';
-import { fromDbDate } from '../common/dates';
+import type { EntityManager } from 'typeorm';
+import { Employee } from '../database/entities/employee.entity';
 
-/** Relations loaded with every employee read. */
-export const employeeInclude = {
-  department: { select: { id: true, name: true } },
-  designation: { select: { id: true, title: true } },
-  manager: { select: { id: true, firstName: true, lastName: true, employeeNumber: true } },
-} satisfies Prisma.EmployeeInclude;
-
-export type EmployeeRow = Prisma.EmployeeGetPayload<{ include: typeof employeeInclude }>;
+/**
+ * Loads an employee with the summary fields the API shows for department, designation and manager.
+ * Columns not listed here, such as the manager's salary, are never selected.
+ */
+export function employeeQuery(manager: EntityManager) {
+  return manager
+    .createQueryBuilder(Employee, 'employee')
+    .leftJoin('employee.department', 'department')
+    .addSelect(['department.id', 'department.name'])
+    .leftJoin('employee.designation', 'designation')
+    .addSelect(['designation.id', 'designation.title'])
+    .leftJoin('employee.manager', 'manager')
+    .addSelect(['manager.id', 'manager.firstName', 'manager.lastName', 'manager.employeeNumber']);
+}
 
 export interface EmployeeView {
   id: string;
@@ -35,7 +41,7 @@ export function employeeCode(employeeNumber: number): string {
  * Maps a database row to the API shape.
  * Sensitive fields are added only when the caller is allowed to see them, so they never reach other callers.
  */
-export function toEmployeeView(row: EmployeeRow, includeSensitive: boolean): EmployeeView {
+export function toEmployeeView(row: Employee, includeSensitive: boolean): EmployeeView {
   const view: EmployeeView = {
     id: row.id,
     employeeCode: employeeCode(row.employeeNumber),
@@ -43,10 +49,11 @@ export function toEmployeeView(row: EmployeeRow, includeSensitive: boolean): Emp
     lastName: row.lastName,
     email: row.email,
     phone: row.phone,
-    hireDate: fromDbDate(row.hireDate),
+    hireDate: row.hireDate,
     status: row.status,
-    department: row.department,
-    designation: row.designation,
+    // Pick the fields explicitly, so an extra column on a relation never reaches the response
+    department: row.department ? { id: row.department.id, name: row.department.name } : null,
+    designation: row.designation ? { id: row.designation.id, title: row.designation.title } : null,
     manager: row.manager
       ? {
           id: row.manager.id,
@@ -67,11 +74,12 @@ export function toEmployeeView(row: EmployeeRow, includeSensitive: boolean): Emp
 }
 
 /**
- * Annual salary as text with two decimal places. Decimal.toString() drops trailing zeros
- * (75000.00 becomes "75000"), so toFixed(2) keeps the scale the database stores.
+ * Annual salary as text with two decimal places, for example "75000.00".
+ * The database returns numeric values as text, but a value written in this request may still be "75000",
+ * so it is normalized here. The result matches what the database stores (scale 2).
  */
-function formatSalary(salary: { toFixed(dp: number): string } | null): string | null {
-  return salary?.toFixed(2) ?? null;
+function formatSalary(salary: string | null): string | null {
+  return salary === null ? null : Number(salary).toFixed(2);
 }
 
 /** Plain values of an employee, used for audit diffs. Sensitive fields are redacted by the audit layer. */
@@ -80,21 +88,21 @@ export function employeeSnapshot(row: {
   lastName: string;
   email: string;
   phone: string | null;
-  hireDate: Date;
+  hireDate: string;
   status: string;
   departmentId: string | null;
   designationId: string | null;
   managerId: string | null;
   nationalId: string | null;
   bankAccount: string | null;
-  salary: { toFixed(dp: number): string } | null;
+  salary: string | null;
 }): Record<string, unknown> {
   return {
     firstName: row.firstName,
     lastName: row.lastName,
     email: row.email,
     phone: row.phone,
-    hireDate: fromDbDate(row.hireDate),
+    hireDate: row.hireDate,
     status: row.status,
     departmentId: row.departmentId,
     designationId: row.designationId,

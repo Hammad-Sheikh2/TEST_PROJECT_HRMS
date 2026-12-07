@@ -5,15 +5,23 @@ import { getOptionsToken } from '@nestjs/throttler';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { PasswordHasher } from '@nestjs/authentication';
+import { DataSource } from 'typeorm';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
-import { PrismaService } from '../src/prisma/prisma.service';
-import { Role } from '../src/generated/prisma/client';
+import { Department } from '../src/database/entities/department.entity';
+import { Designation } from '../src/database/entities/designation.entity';
+import { Employee } from '../src/database/entities/employee.entity';
+import { Holiday } from '../src/database/entities/holiday.entity';
+import { LeaveType } from '../src/database/entities/leave-type.entity';
+import { User } from '../src/database/entities/user.entity';
+import { Role } from '../src/database/entities/enums';
 
 // Generated for each run. Never written into the code or stored anywhere.
 const PASSWORD = randomBytes(24).toString('base64url');
 // Distinctive salary so a test can prove it never appears in audit output
 const SALARY = '123456.78';
+// Dates are stored as calendar dates, so the seed uses plain 'YYYY-MM-DD' strings
+const HIRE_DATE = '2024-01-15';
 
 // Tables truncated before the suite runs. Only ever the *_test database (see test/setup-env.ts).
 const TABLES = [
@@ -30,7 +38,7 @@ const TABLES = [
 
 describe('HRMS API (e2e)', () => {
   let app: INestApplication<App>;
-  let prisma: PrismaService;
+  let dataSource: DataSource;
   const ids: Record<string, string> = {};
   const tokens: Record<string, string> = {};
   let annualLeaveTypeId: string;
@@ -47,9 +55,10 @@ describe('HRMS API (e2e)', () => {
     app = moduleRef.createNestApplication();
     configureApp(app);
     await app.init();
-    prisma = app.get(PrismaService);
+    dataSource = app.get(DataSource);
 
-    await prisma.$executeRawUnsafe(`TRUNCATE TABLE ${TABLES.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`);
+    const quoted = TABLES.map((table) => `"${table}"`).join(', ');
+    await dataSource.query(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
     await seed();
 
     for (const username of ['admin', 'hr', 'manager', 'report', 'other', 'orphan']) {
@@ -67,65 +76,60 @@ describe('HRMS API (e2e)', () => {
 
   async function seed(): Promise<void> {
     const passwordHash = await new PasswordHasher().hash(PASSWORD);
-    const engineering = await prisma.department.create({ data: { name: 'Engineering' } });
-    const people = await prisma.department.create({ data: { name: 'People' } });
-    const engineer = await prisma.designation.create({ data: { title: 'Engineer' } });
+    const departments = dataSource.getRepository(Department);
+    const designations = dataSource.getRepository(Designation);
+    const employees = dataSource.getRepository(Employee);
+    const users = dataSource.getRepository(User);
 
-    const admin = await prisma.employee.create({
-      data: {
-        firstName: 'Test',
-        lastName: 'Admin',
-        email: 'admin@test.example.com',
-        hireDate: new Date('2024-01-15T00:00:00Z'),
-        departmentId: people.id,
-        designationId: engineer.id,
-      },
+    const engineering = await departments.save({ name: 'Engineering' });
+    const people = await departments.save({ name: 'People' });
+    const engineer = await designations.save({ title: 'Engineer' });
+
+    const admin = await employees.save({
+      firstName: 'Test',
+      lastName: 'Admin',
+      email: 'admin@test.example.com',
+      hireDate: HIRE_DATE,
+      departmentId: people.id,
+      designationId: engineer.id,
     });
-    const hr = await prisma.employee.create({
-      data: {
-        firstName: 'Test',
-        lastName: 'HR',
-        email: 'hr@test.example.com',
-        hireDate: new Date('2024-01-15T00:00:00Z'),
-        departmentId: people.id,
-        designationId: engineer.id,
-        salary: '70000.00',
-      },
+    const hr = await employees.save({
+      firstName: 'Test',
+      lastName: 'HR',
+      email: 'hr@test.example.com',
+      hireDate: HIRE_DATE,
+      departmentId: people.id,
+      designationId: engineer.id,
+      salary: '70000.00',
     });
-    const manager = await prisma.employee.create({
-      data: {
-        firstName: 'Test',
-        lastName: 'Manager',
-        email: 'manager@test.example.com',
-        hireDate: new Date('2024-01-15T00:00:00Z'),
-        departmentId: engineering.id,
-        designationId: engineer.id,
-        salary: '110000.00',
-      },
+    const manager = await employees.save({
+      firstName: 'Test',
+      lastName: 'Manager',
+      email: 'manager@test.example.com',
+      hireDate: HIRE_DATE,
+      departmentId: engineering.id,
+      designationId: engineer.id,
+      salary: '110000.00',
     });
-    const report = await prisma.employee.create({
-      data: {
-        firstName: 'Test',
-        lastName: 'Report',
-        email: 'report@test.example.com',
-        hireDate: new Date('2024-01-15T00:00:00Z'),
-        departmentId: engineering.id,
-        designationId: engineer.id,
-        managerId: manager.id,
-        salary: '80000.00',
-        nationalId: 'NID-REPORT-1',
-      },
+    const report = await employees.save({
+      firstName: 'Test',
+      lastName: 'Report',
+      email: 'report@test.example.com',
+      hireDate: HIRE_DATE,
+      departmentId: engineering.id,
+      designationId: engineer.id,
+      managerId: manager.id,
+      salary: '80000.00',
+      nationalId: 'NID-REPORT-1',
     });
-    const other = await prisma.employee.create({
-      data: {
-        firstName: 'Test',
-        lastName: 'Other',
-        email: 'other@test.example.com',
-        hireDate: new Date('2024-01-15T00:00:00Z'),
-        departmentId: engineering.id,
-        designationId: engineer.id,
-        salary: SALARY,
-      },
+    const other = await employees.save({
+      firstName: 'Test',
+      lastName: 'Other',
+      email: 'other@test.example.com',
+      hireDate: HIRE_DATE,
+      departmentId: engineering.id,
+      designationId: engineer.id,
+      salary: SALARY,
     });
 
     ids.admin = admin.id;
@@ -143,21 +147,19 @@ describe('HRMS API (e2e)', () => {
       { username: 'orphan', role: Role.EMPLOYEE, employeeId: null },
     ];
     for (const account of accounts) {
-      await prisma.user.create({
-        data: {
-          username: account.username,
-          email: `${account.username}@test.example.com`,
-          passwordHash,
-          role: account.role,
-          employeeId: account.employeeId,
-        },
+      await users.save({
+        username: account.username,
+        email: `${account.username}@test.example.com`,
+        passwordHash,
+        role: account.role,
+        employeeId: account.employeeId,
       });
     }
 
-    const annual = await prisma.leaveType.create({ data: { name: 'Annual', annualAllowance: 5 } });
+    const annual = await dataSource.getRepository(LeaveType).save({ name: 'Annual', annualAllowance: 5 });
     annualLeaveTypeId = annual.id;
     // Wednesday, inside the leave range used below
-    await prisma.holiday.create({ data: { date: new Date('2030-03-06T00:00:00Z'), name: 'Test holiday' } });
+    await dataSource.getRepository(Holiday).save({ date: '2030-03-06', name: 'Test holiday' });
   }
 
   describe('authentication', () => {

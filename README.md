@@ -85,16 +85,10 @@ cd backend
 npm ci
 ```
 
-npm 12 does not run install scripts, so generate the Prisma client explicitly. The generated code is gitignored.
+Apply the migrations to the development database. The schema lives in the TypeORM entities under `backend/src/database/entities` and the migrations under `backend/src/database/migrations`. Nothing needs to be generated first.
 
 ```bash
-npx prisma generate
-```
-
-Apply the migrations to the development database.
-
-```bash
-npx prisma migrate deploy
+npm run db:migrate
 ```
 
 Optional: load demo data. The demo accounts are `admin`, `hr`, `manager`, `engineer`, `analyst` and `ops`. All of them use `SEED_PASSWORD`. Running the seed again resets those passwords.
@@ -153,7 +147,7 @@ npm run build
 
 ## Repository layout
 
-- `backend/`: NestJS API, Prisma schema and migrations, unit and e2e tests.
+- `backend/`: NestJS API, TypeORM entities and migrations, unit and e2e tests.
 - `frontend/`: React and Vite web app.
 - `docker-compose.yml` and `docker/postgres/init/`: local PostgreSQL.
 - `.github/workflows/ci.yml`: lint, test and build for both apps.

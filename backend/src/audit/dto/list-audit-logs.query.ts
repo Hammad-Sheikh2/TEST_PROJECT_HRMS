@@ -1,5 +1,5 @@
 import { IsEnum, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
-import { AuditAction } from '../../generated/prisma/client';
+import { AuditAction } from '../../database/entities/enums';
 import { PaginationQueryDto } from '../../common/pagination';
 
 export class ListAuditLogsQueryDto extends PaginationQueryDto {

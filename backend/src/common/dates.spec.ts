@@ -1,4 +1,4 @@
-import { addDays, dayOfWeek, daysBetween, fromDbDate, isValidDateOnly, localDateString, toDbDate } from './dates';
+import { addDays, dayOfWeek, daysBetween, isValidDateOnly, localDateString } from './dates';
 
 describe('dates', () => {
   it('reports the calendar date in the office time zone, not UTC', () => {
@@ -21,8 +21,7 @@ describe('dates', () => {
     expect(isValidDateOnly('07/12/2026')).toBe(false);
   });
 
-  it('round-trips database dates and reports weekdays', () => {
-    expect(fromDbDate(toDbDate('2026-12-07'))).toBe('2026-12-07');
+  it('reports weekdays and the number of days between two dates', () => {
     expect(dayOfWeek('2026-12-07')).toBe(1); // Monday
     expect(daysBetween('2026-12-01', '2026-12-08')).toBe(7);
   });

@@ -1,5 +1,5 @@
 import { IsEmail, IsEnum, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
-import { Role } from '../../generated/prisma/client';
+import { Role } from '../../database/entities/enums';
 
 export class CreateUserDto {
   /** Letters, digits, dot, underscore or hyphen. Stored in lowercase. */

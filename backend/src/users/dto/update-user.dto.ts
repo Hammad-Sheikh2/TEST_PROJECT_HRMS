@@ -1,5 +1,5 @@
 import { IsBoolean, IsEnum, IsOptional, IsUUID } from 'class-validator';
-import { Role } from '../../generated/prisma/client';
+import { Role } from '../../database/entities/enums';
 
 export class UpdateUserDto {
   @IsOptional()
