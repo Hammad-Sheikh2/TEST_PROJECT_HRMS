@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getOptionsToken } from '@nestjs/throttler';
@@ -9,8 +10,8 @@ import { configureApp } from '../src/app.setup';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { Role } from '../src/generated/prisma/client';
 
-// Test-only password, never used outside this suite
-const PASSWORD = 'REDACTED-PASSWORD-1';
+// Generated for each run. Never written into the code or stored anywhere.
+const PASSWORD = randomBytes(24).toString('base64url');
 // Distinctive salary so a test can prove it never appears in audit output
 const SALARY = '123456.78';
 
@@ -181,7 +182,7 @@ describe('HRMS API (e2e)', () => {
     it('answers a wrong password and an unknown account with the same error', async () => {
       const wrongPassword = await request(server())
         .post('/api/auth/login')
-        .send({ identifier: 'report', password: 'REDACTED-PASSWORD-2' })
+        .send({ identifier: 'report', password: `${PASSWORD}-wrong` })
         .expect(401);
       const unknownUser = await request(server())
         .post('/api/auth/login')
@@ -437,7 +438,7 @@ describe('HRMS API (e2e)', () => {
       const changed = await request(server())
         .post('/api/auth/change-password')
         .set({ Authorization: `Bearer ${oldToken}` })
-        .send({ currentPassword: PASSWORD, newPassword: 'REDACTED-PASSWORD-3' })
+        .send({ currentPassword: PASSWORD, newPassword: randomBytes(24).toString('base64url') })
         .expect(200);
 
       await request(server())

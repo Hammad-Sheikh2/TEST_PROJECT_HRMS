@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getOptionsToken } from '@nestjs/throttler';
@@ -31,7 +32,7 @@ describe('login rate limit (e2e)', () => {
     const attempt = () =>
       request(app.getHttpServer())
         .post('/api/auth/login')
-        .send({ identifier: 'nobody', password: 'REDACTED-PASSWORD-1' });
+        .send({ identifier: 'nobody', password: randomBytes(16).toString('base64url') });
 
     for (let i = 0; i < LIMIT; i++) {
       await attempt().expect(401);
