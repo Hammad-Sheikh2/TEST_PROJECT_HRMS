@@ -1,8 +1,9 @@
+import { randomBytes } from 'node:crypto';
 import { validateEnv } from './env.validation';
 
 const validEnv = {
   DATABASE_URL: 'postgresql://app@localhost:5432/hrms_dev',
-  JWT_SECRET: 'a'.repeat(64),
+  JWT_SECRET: randomBytes(32).toString('hex'),
   CORS_ORIGIN: 'http://localhost:5173',
   APP_TIMEZONE: 'America/New_York',
 };
@@ -18,7 +19,12 @@ describe('validateEnv', () => {
 
   it('reports every problem at once, not just the first', () => {
     expect(() =>
-      validateEnv({ ...validEnv, JWT_SECRET: 'REDACTED', JWT_TTL: 'forever', APP_TIMEZONE: 'Mars/Olympus' }),
+      validateEnv({
+        ...validEnv,
+        JWT_SECRET: randomBytes(4).toString('hex'),
+        JWT_TTL: 'forever',
+        APP_TIMEZONE: 'Mars/Olympus',
+      }),
     ).toThrow(/JWT_SECRET[\s\S]*JWT_TTL[\s\S]*APP_TIMEZONE/);
   });
 

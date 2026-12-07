@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { getOptionsToken } from '@nestjs/throttler';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { PasswordHasher } from '@nestjs/authentication';
@@ -8,8 +10,8 @@ import { configureApp } from '../src/app.setup';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { Role } from '../src/generated/prisma/client';
 
-// Test-only password, never used outside this suite
-const PASSWORD = 'REDACTED-PASSWORD-1';
+// Generated for each run. Never written into the code or stored anywhere.
+const PASSWORD = randomBytes(24).toString('base64url');
 // Distinctive salary so a test can prove it never appears in audit output
 const SALARY = '123456.78';
 
@@ -37,7 +39,11 @@ describe('HRMS API (e2e)', () => {
   const auth = (key: string) => ({ Authorization: `Bearer ${tokens[key]}` });
 
   beforeAll(async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    // Raised limit: this suite signs in many times in a row. The limit itself is tested in login-throttle.e2e-spec.ts
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(getOptionsToken())
+      .useValue({ throttlers: [{ name: 'login', ttl: 60_000, limit: 1000 }] })
+      .compile();
     app = moduleRef.createNestApplication();
     configureApp(app);
     await app.init();
@@ -156,7 +162,9 @@ describe('HRMS API (e2e)', () => {
 
   describe('authentication', () => {
     it('serves the health check without a token', async () => {
-      await request(server()).get('/api/health').expect(200).expect({ status: 'ok', database: 'up' });
+      const res = await request(server()).get('/api/health').expect(200).expect({ status: 'ok', database: 'up' });
+      // helmet is applied: a security header from it must be present
+      expect(res.headers['x-content-type-options']).toBe('nosniff');
     });
 
     it('refuses protected routes without a token', async () => {
@@ -174,7 +182,7 @@ describe('HRMS API (e2e)', () => {
     it('answers a wrong password and an unknown account with the same error', async () => {
       const wrongPassword = await request(server())
         .post('/api/auth/login')
-        .send({ identifier: 'report', password: 'REDACTED-PASSWORD-2' })
+        .send({ identifier: 'report', password: `${PASSWORD}-wrong` })
         .expect(401);
       const unknownUser = await request(server())
         .post('/api/auth/login')
@@ -430,7 +438,7 @@ describe('HRMS API (e2e)', () => {
       const changed = await request(server())
         .post('/api/auth/change-password')
         .set({ Authorization: `Bearer ${oldToken}` })
-        .send({ currentPassword: PASSWORD, newPassword: 'REDACTED-PASSWORD-3' })
+        .send({ currentPassword: PASSWORD, newPassword: randomBytes(24).toString('base64url') })
         .expect(200);
 
       await request(server())

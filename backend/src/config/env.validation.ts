@@ -9,6 +9,7 @@ export interface EnvConfig {
   JWT_AUDIENCE: string;
   CORS_ORIGIN: string;
   APP_TIMEZONE: string;
+  LOGIN_ATTEMPTS_PER_MINUTE: number;
 }
 
 const REQUIRED_KEYS = ['DATABASE_URL', 'JWT_SECRET', 'CORS_ORIGIN', 'APP_TIMEZONE'] as const;
@@ -49,6 +50,12 @@ export function validateEnv(raw: Record<string, unknown>): EnvConfig {
     problems.push('PORT must be an integer between 1 and 65535');
   }
 
+  // Sign-in attempts allowed per client IP per minute. Slows password guessing without locking real users out.
+  const loginAttempts = Number(text(raw, 'LOGIN_ATTEMPTS_PER_MINUTE', '10'));
+  if (!Number.isInteger(loginAttempts) || loginAttempts < 1 || loginAttempts > 1000) {
+    problems.push('LOGIN_ATTEMPTS_PER_MINUTE must be an integer between 1 and 1000');
+  }
+
   const timeZone = text(raw, 'APP_TIMEZONE');
   if (timeZone) {
     try {
@@ -72,5 +79,6 @@ export function validateEnv(raw: Record<string, unknown>): EnvConfig {
     JWT_AUDIENCE: text(raw, 'JWT_AUDIENCE', 'hrms-web'),
     CORS_ORIGIN: text(raw, 'CORS_ORIGIN'),
     APP_TIMEZONE: timeZone,
+    LOGIN_ATTEMPTS_PER_MINUTE: loginAttempts,
   };
 }

@@ -1,0 +1,27 @@
+# Local PostgreSQL 16 for development and e2e tests (an alternative to a local install).
+# Usage: POSTGRES_PASSWORD=<choose a password> docker compose up -d
+# Creates hrms_dev (default database) and hrms_test (via docker/postgres/init), both owned by hrms_app.
+# The password is read from the environment, never stored in this file.
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hrms_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before running docker compose}
+      POSTGRES_DB: hrms_dev
+    ports:
+      # Change the host port if a local PostgreSQL already uses 5432
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - hrms-pgdata:/var/lib/postgresql/data
+      # Runs once, when the data volume is first created
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hrms_app -d hrms_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  hrms-pgdata:

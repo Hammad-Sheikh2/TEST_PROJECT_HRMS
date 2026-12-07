@@ -1,6 +1,7 @@
 import { ValidationPipe, INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import helmet from 'helmet';
 
 /**
  * Applies the HTTP setup shared by the server and the e2e tests:
@@ -8,6 +9,11 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
  */
 export function configureApp(app: INestApplication): void {
   const config = app.get(ConfigService);
+  const isProduction = config.getOrThrow<string>('NODE_ENV') === 'production';
+
+  // Security headers (HSTS, nosniff, frame and referrer policies). The strict content policy applies in production;
+  // Swagger UI needs inline scripts, so it is switched off in development.
+  app.use(helmet({ contentSecurityPolicy: isProduction }));
 
   // Every API route lives under /api
   app.setGlobalPrefix('api');
@@ -19,7 +25,7 @@ export function configureApp(app: INestApplication): void {
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
 
   // The interactive API docs are for development. They are not served in production.
-  if (config.getOrThrow<string>('NODE_ENV') !== 'production') {
+  if (!isProduction) {
     const document = SwaggerModule.createDocument(
       app,
       new DocumentBuilder().setTitle('HRMS API').setVersion('0.1.0').addBearerAuth().build(),

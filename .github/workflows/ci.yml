@@ -1,0 +1,101 @@
+# Continuous integration: lint, format, test and build for the backend and the frontend.
+# The PostgreSQL password and JWT secret are generated for each run and masked in logs. Nothing secret is stored here.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      NODE_ENV: test
+      APP_TIMEZONE: America/New_York
+      CORS_ORIGIN: http://localhost:5173
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      # Throwaway PostgreSQL 16 container for the e2e suite. It is removed with the runner.
+      - name: Start PostgreSQL and set test secrets
+        working-directory: .
+        run: |
+          PASSWORD="$(openssl rand -hex 16)"
+          JWT="$(openssl rand -hex 32)"
+          echo "::add-mask::${PASSWORD}"
+          echo "::add-mask::${JWT}"
+          docker run -d --name hrms-pg -p 5432:5432 \
+            -e POSTGRES_USER=hrms_app \
+            -e POSTGRES_PASSWORD="${PASSWORD}" \
+            -e POSTGRES_DB=hrms_test \
+            postgres:16
+          # Wait for the server over TCP. The image's first-run server only listens on a socket.
+          until docker exec hrms-pg pg_isready -h localhost -p 5432 -U hrms_app -d hrms_test; do sleep 2; done
+          echo "DATABASE_URL_TEST=postgresql://hrms_app:${PASSWORD}@localhost:5432/hrms_test" >> "$GITHUB_ENV"
+          echo "JWT_SECRET=${JWT}" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm ci
+
+      # npm does not run install scripts that generate the Prisma client, so run it explicitly
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: E2E tests (applies migrations to the test database first)
+        run: npm run test:e2e
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Build
+        run: npm run build
