@@ -1,4 +1,4 @@
-import type { Prisma } from '../generated/prisma/client';
+import type { ObjectLiteral, SelectQueryBuilder } from 'typeorm';
 import type { AuthUser } from '../auth/auth-user';
 
 /** True for HR and Admin accounts, which can see and change every employee. */
@@ -20,16 +20,25 @@ export function isDirectManagerOf(user: AuthUser | null, managerId: string | nul
 }
 
 /**
- * Which employee records a user may see in lists.
+ * Limits a query to the employee records the caller may see.
+ * `employeeIdColumn` names the column that holds an employee id, for example 'request.employeeId'.
  * HR and Admin see everyone. Everyone else sees themself and their direct reports.
  * An account with no employee record sees nothing.
  */
-export function employeeScope(user: AuthUser): Prisma.EmployeeWhereInput {
+export function applyEmployeeScope<T extends ObjectLiteral>(
+  query: SelectQueryBuilder<T>,
+  employeeIdColumn: string,
+  user: AuthUser,
+): SelectQueryBuilder<T> {
   if (isHrOrAdmin(user)) {
-    return {};
+    return query;
   }
   if (!user.employeeId) {
-    return { id: { in: [] } };
+    return query.andWhere('1 = 0');
   }
-  return { OR: [{ id: user.employeeId }, { managerId: user.employeeId }] };
+  // The column must be one of: the caller's own id, or an employee whose manager is the caller
+  return query.andWhere(
+    `${employeeIdColumn} IN (SELECT visible.id FROM "Employee" visible WHERE visible.id = :scopeEmployeeId OR visible."managerId" = :scopeEmployeeId)`,
+    { scopeEmployeeId: user.employeeId },
+  );
 }

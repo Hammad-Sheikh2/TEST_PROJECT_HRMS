@@ -7,16 +7,21 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AuthorizationService } from '@nestjs/authorization';
-import { LeaveStatus, Prisma } from '../generated/prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Between, DataSource, EntityManager, In, LessThanOrEqual, MoreThanOrEqual, Not, Repository } from 'typeorm';
+import { Employee } from '../database/entities/employee.entity';
+import { LeaveRequest } from '../database/entities/leave-request.entity';
+import { LeaveType } from '../database/entities/leave-type.entity';
+import { LeaveStatus } from '../database/entities/enums';
 import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../auth/auth-user';
-import { employeeScope } from '../common/access';
+import { applyEmployeeScope } from '../common/access';
 import { Page, pageOf, pageWindow } from '../common/pagination';
 import { diffChanges } from '../common/redact';
-import { daysBetween, fromDbDate, localDateString, toDbDate } from '../common/dates';
-import { OrganizationService } from '../organization/organization.service';
+import { daysBetween, localDateString } from '../common/dates';
+import { patchRow } from '../common/query';
 import { employeeCode } from '../employees/employee.view';
+import { OrganizationService } from '../organization/organization.service';
 import { LeavePolicy } from './leave.policy';
 import { countWorkingDays } from './working-days';
 import {
@@ -30,20 +35,8 @@ import {
 // Longest single request, in calendar days. Keeps the holiday lookup bounded.
 const MAX_REQUEST_DAYS = 366;
 
-const REQUEST_INCLUDE = {
-  employee: { select: { id: true, firstName: true, lastName: true, employeeNumber: true, managerId: true } },
-  leaveType: { select: { id: true, name: true, annualAllowance: true } },
-} satisfies Prisma.LeaveRequestInclude;
-
-type RequestRow = Prisma.LeaveRequestGetPayload<{ include: typeof REQUEST_INCLUDE }>;
-
-interface Usage {
-  approved: number;
-  pending: number;
-}
-
 /** Shape returned to clients. Omits the manager id, which is only used for checks. */
-function toRequestView(row: RequestRow) {
+function toRequestView(row: LeaveRequest) {
   return {
     id: row.id,
     employee: {
@@ -52,8 +45,8 @@ function toRequestView(row: RequestRow) {
       employeeCode: employeeCode(row.employee.employeeNumber),
     },
     leaveType: { id: row.leaveType.id, name: row.leaveType.name },
-    startDate: fromDbDate(row.startDate),
-    endDate: fromDbDate(row.endDate),
+    startDate: row.startDate,
+    endDate: row.endDate,
     workingDays: row.workingDays,
     reason: row.reason,
     status: row.status,
@@ -63,9 +56,33 @@ function toRequestView(row: RequestRow) {
   };
 }
 
+/**
+ * A leave request with the employee and leave type summaries the API returns.
+ * Only the listed employee columns are selected, so salary and other sensitive fields are never loaded here.
+ */
+function requestQuery(manager: EntityManager) {
+  return manager
+    .createQueryBuilder(LeaveRequest, 'request')
+    .innerJoin('request.employee', 'employee')
+    .addSelect([
+      'employee.id',
+      'employee.firstName',
+      'employee.lastName',
+      'employee.employeeNumber',
+      'employee.managerId',
+    ])
+    .innerJoin('request.leaveType', 'leaveType')
+    .addSelect(['leaveType.id', 'leaveType.name', 'leaveType.annualAllowance']);
+}
+
 /** Date range for a calendar year. A request counts toward the year its start date falls in. */
 function yearRange(year: number) {
-  return { gte: toDbDate(`${year}-01-01`), lte: toDbDate(`${year}-12-31`) };
+  return Between(`${year}-01-01`, `${year}-12-31`);
+}
+
+interface Usage {
+  approved: number;
+  pending: number;
 }
 
 function actorFields(actor: AuthUser) {
@@ -77,7 +94,10 @@ export class LeaveService {
   private readonly timeZone: string;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DataSource,
+    @InjectRepository(LeaveType) private readonly leaveTypes: Repository<LeaveType>,
+    @InjectRepository(LeaveRequest) private readonly leaveRequests: Repository<LeaveRequest>,
+    @InjectRepository(Employee) private readonly employees: Repository<Employee>,
     private readonly audit: AuditService,
     private readonly organization: OrganizationService,
     private readonly authz: AuthorizationService,
@@ -89,17 +109,15 @@ export class LeaveService {
   // ---- Leave types ----
 
   listTypes() {
-    return this.prisma.leaveType.findMany({ orderBy: { name: 'asc' } });
+    return this.leaveTypes.find({ order: { name: 'ASC' } });
   }
 
   createType(actor: AuthUser, dto: CreateLeaveTypeDto) {
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.leaveType.create({
-        data: {
-          name: dto.name.trim(),
-          annualAllowance: dto.annualAllowance ?? null,
-          isActive: dto.isActive ?? true,
-        },
+    return this.db.transaction(async (em) => {
+      const row = await em.save(LeaveType, {
+        name: dto.name.trim(),
+        annualAllowance: dto.annualAllowance ?? null,
+        isActive: dto.isActive ?? true,
       });
       await this.audit.record(
         {
@@ -109,26 +127,24 @@ export class LeaveService {
           ...actorFields(actor),
           changes: { name: row.name, annualAllowance: row.annualAllowance, isActive: row.isActive },
         },
-        tx,
+        em,
       );
       return row;
     });
   }
 
   async updateType(actor: AuthUser, id: string, dto: UpdateLeaveTypeDto) {
-    const before = await this.prisma.leaveType.findUnique({ where: { id } });
+    const before = await this.leaveTypes.findOneBy({ id });
     if (!before) {
       throw new NotFoundException('Leave type not found');
     }
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.leaveType.update({
-        where: { id },
-        data: {
-          name: dto.name?.trim(),
-          annualAllowance: dto.annualAllowance,
-          isActive: dto.isActive,
-        },
+    return this.db.transaction(async (em) => {
+      await patchRow(em, LeaveType, id, {
+        name: dto.name?.trim(),
+        annualAllowance: dto.annualAllowance,
+        isActive: dto.isActive,
       });
+      const row = await em.findOneByOrFail(LeaveType, { id });
       const diff = diffChanges(
         { name: before.name, annualAllowance: before.annualAllowance, isActive: before.isActive },
         { name: row.name, annualAllowance: row.annualAllowance, isActive: row.isActive },
@@ -136,7 +152,7 @@ export class LeaveService {
       if (diff) {
         await this.audit.record(
           { action: 'UPDATE', entityType: 'LeaveType', entityId: id, ...actorFields(actor), changes: diff },
-          tx,
+          em,
         );
       }
       return row;
@@ -151,18 +167,22 @@ export class LeaveService {
     if (!employeeId) {
       throw new BadRequestException('Choose an employee, or sign in with an account linked to an employee record');
     }
-    const visible = await this.prisma.employee.findFirst({
-      where: { AND: [{ id: employeeId }, employeeScope(actor)] },
-      select: { id: true },
-    });
-    if (!visible) {
+
+    const scoped = applyEmployeeScope(
+      this.employees.createQueryBuilder('employee').select('employee.id').where('employee.id = :employeeId', {
+        employeeId,
+      }),
+      'employee.id',
+      actor,
+    );
+    if (!(await scoped.getOne())) {
       throw new NotFoundException('Employee not found');
     }
 
     const year = query.year ?? Number(localDateString(this.timeZone).slice(0, 4));
     const [types, usage] = await Promise.all([
-      this.prisma.leaveType.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } }),
-      this.usageByType(this.prisma, employeeId, year),
+      this.leaveTypes.find({ where: { isActive: true }, order: { name: 'ASC' } }),
+      this.usageByType(this.db.manager, employeeId, year),
     ]);
 
     return {
@@ -184,23 +204,17 @@ export class LeaveService {
   // ---- Requests ----
 
   async list(actor: AuthUser, query: ListLeaveRequestsQueryDto): Promise<Page<ReturnType<typeof toRequestView>>> {
-    const where: Prisma.LeaveRequestWhereInput = {
-      AND: [
-        { employee: employeeScope(actor) },
-        ...(query.status ? [{ status: query.status }] : []),
-        ...(query.employeeId ? [{ employeeId: query.employeeId }] : []),
-      ],
-    };
+    const { skip, take } = pageWindow(query);
+    const qb = requestQuery(this.db.manager).orderBy('request.createdAt', 'DESC').offset(skip).limit(take);
+    applyEmployeeScope(qb, 'request.employeeId', actor);
+    if (query.status) {
+      qb.andWhere('request.status = :status', { status: query.status });
+    }
+    if (query.employeeId) {
+      qb.andWhere('request.employeeId = :employeeId', { employeeId: query.employeeId });
+    }
 
-    const [rows, total] = await this.prisma.$transaction([
-      this.prisma.leaveRequest.findMany({
-        where,
-        include: REQUEST_INCLUDE,
-        orderBy: { createdAt: 'desc' },
-        ...pageWindow(query),
-      }),
-      this.prisma.leaveRequest.count({ where }),
-    ]);
+    const [rows, total] = await qb.getManyAndCount();
     return pageOf(rows.map(toRequestView), total, query);
   }
 
@@ -225,7 +239,7 @@ export class LeaveService {
       throw new BadRequestException(`A single request may cover at most ${MAX_REQUEST_DAYS} days`);
     }
 
-    const type = await this.prisma.leaveType.findUnique({ where: { id: dto.leaveTypeId } });
+    const type = await this.leaveTypes.findOneBy({ id: dto.leaveTypeId });
     if (!type || !type.isActive) {
       throw new BadRequestException('Leave type not found or inactive');
     }
@@ -236,60 +250,52 @@ export class LeaveService {
       throw new BadRequestException('The selected dates contain no working days');
     }
 
-    const startDb = toDbDate(dto.startDate);
-    const endDb = toDbDate(dto.endDate);
     const year = Number(dto.startDate.slice(0, 4));
 
-    const created = await this.prisma.$transaction(
-      async (tx) => {
-        const overlap = await tx.leaveRequest.findFirst({
-          where: {
-            employeeId,
-            status: { in: [LeaveStatus.PENDING, LeaveStatus.APPROVED] },
-            startDate: { lte: endDb },
-            endDate: { gte: startDb },
-          },
-          select: { id: true },
-        });
-        if (overlap) {
-          throw new ConflictException('You already have a pending or approved leave request for overlapping dates');
-        }
+    const created = await this.db.transaction('SERIALIZABLE', async (em) => {
+      const overlap = await em.findOne(LeaveRequest, {
+        where: {
+          employeeId,
+          status: In([LeaveStatus.PENDING, LeaveStatus.APPROVED]),
+          startDate: LessThanOrEqual(dto.endDate),
+          endDate: MoreThanOrEqual(dto.startDate),
+        },
+        select: { id: true },
+      });
+      if (overlap) {
+        throw new ConflictException('You already have a pending or approved leave request for overlapping dates');
+      }
 
-        if (type.annualAllowance !== null) {
-          const used = (await this.usageByType(tx, employeeId, year)).get(type.id) ?? { approved: 0, pending: 0 };
-          const remaining = type.annualAllowance - used.approved - used.pending;
-          if (workingDays > remaining) {
-            throw new BadRequestException(
-              `Insufficient ${type.name} balance: ${Math.max(remaining, 0)} day(s) left, ${workingDays} requested`,
-            );
-          }
+      if (type.annualAllowance !== null) {
+        const used = (await this.usageByType(em, employeeId, year)).get(type.id) ?? { approved: 0, pending: 0 };
+        const remaining = type.annualAllowance - used.approved - used.pending;
+        if (workingDays > remaining) {
+          throw new BadRequestException(
+            `Insufficient ${type.name} balance: ${Math.max(remaining, 0)} day(s) left, ${workingDays} requested`,
+          );
         }
+      }
 
-        const row = await tx.leaveRequest.create({
-          data: {
-            employeeId,
-            leaveTypeId: type.id,
-            startDate: startDb,
-            endDate: endDb,
-            workingDays,
-            reason: dto.reason ?? null,
-          },
-          include: REQUEST_INCLUDE,
-        });
-        await this.audit.record(
-          {
-            action: 'CREATE',
-            entityType: 'LeaveRequest',
-            entityId: row.id,
-            ...actorFields(actor),
-            changes: { leaveType: type.name, startDate: dto.startDate, endDate: dto.endDate, workingDays },
-          },
-          tx,
-        );
-        return row;
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-    );
+      const row = await em.save(LeaveRequest, {
+        employeeId,
+        leaveTypeId: type.id,
+        startDate: dto.startDate,
+        endDate: dto.endDate,
+        workingDays,
+        reason: dto.reason ?? null,
+      });
+      await this.audit.record(
+        {
+          action: 'CREATE',
+          entityType: 'LeaveRequest',
+          entityId: row.id,
+          ...actorFields(actor),
+          changes: { leaveType: type.name, startDate: dto.startDate, endDate: dto.endDate, workingDays },
+        },
+        em,
+      );
+      return requestQuery(em).where('request.id = :id', { id: row.id }).getOneOrFail();
+    });
     return toRequestView(created);
   }
 
@@ -311,52 +317,50 @@ export class LeaveService {
     }
 
     const nextStatus = decision === 'APPROVE' ? LeaveStatus.APPROVED : LeaveStatus.REJECTED;
-    const updated = await this.prisma.$transaction(
-      async (tx) => {
-        const allowance = row.leaveType.annualAllowance;
-        if (decision === 'APPROVE' && allowance !== null) {
-          // Count every other open request, so the balance is checked again at decision time
-          const year = Number(fromDbDate(row.startDate).slice(0, 4));
-          const used = (await this.usageByType(tx, row.employeeId, year, row.id)).get(row.leaveTypeId) ?? {
-            approved: 0,
-            pending: 0,
-          };
-          const remaining = allowance - used.approved - used.pending;
-          if (row.workingDays > remaining) {
-            throw new BadRequestException(
-              `Approving would exceed the ${row.leaveType.name} balance: ${Math.max(remaining, 0)} day(s) left`,
-            );
-          }
+    const updated = await this.db.transaction('SERIALIZABLE', async (em) => {
+      const allowance = row.leaveType.annualAllowance;
+      if (decision === 'APPROVE' && allowance !== null) {
+        // Count every other open request, so the balance is checked again at decision time
+        const year = Number(row.startDate.slice(0, 4));
+        const used = (await this.usageByType(em, row.employeeId, year, row.id)).get(row.leaveTypeId) ?? {
+          approved: 0,
+          pending: 0,
+        };
+        const remaining = allowance - used.approved - used.pending;
+        if (row.workingDays > remaining) {
+          throw new BadRequestException(
+            `Approving would exceed the ${row.leaveType.name} balance: ${Math.max(remaining, 0)} day(s) left`,
+          );
         }
+      }
 
-        // The status condition makes this a compare-and-set: a second decision on the same request changes nothing
-        const result = await tx.leaveRequest.updateMany({
-          where: { id, status: LeaveStatus.PENDING },
-          data: { status: nextStatus, decidedById: actor.id, decidedAt: new Date(), decisionNote: note ?? null },
-        });
-        if (result.count !== 1) {
-          throw new ConflictException('This request was already decided');
-        }
+      // The status condition makes this a compare-and-set: a second decision on the same request changes nothing
+      const result = await em.update(
+        LeaveRequest,
+        { id, status: LeaveStatus.PENDING },
+        { status: nextStatus, decidedById: actor.id, decidedAt: new Date(), decisionNote: note ?? null },
+      );
+      if (result.affected !== 1) {
+        throw new ConflictException('This request was already decided');
+      }
 
-        await this.audit.record(
-          {
-            action: decision === 'APPROVE' ? 'APPROVE' : 'REJECT',
-            entityType: 'LeaveRequest',
-            entityId: id,
-            ...actorFields(actor),
-            changes: {
-              status: nextStatus,
-              leaveType: row.leaveType.name,
-              workingDays: row.workingDays,
-              note: note ?? null,
-            },
+      await this.audit.record(
+        {
+          action: decision === 'APPROVE' ? 'APPROVE' : 'REJECT',
+          entityType: 'LeaveRequest',
+          entityId: id,
+          ...actorFields(actor),
+          changes: {
+            status: nextStatus,
+            leaveType: row.leaveType.name,
+            workingDays: row.workingDays,
+            note: note ?? null,
           },
-          tx,
-        );
-        return tx.leaveRequest.findUniqueOrThrow({ where: { id }, include: REQUEST_INCLUDE });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-    );
+        },
+        em,
+      );
+      return requestQuery(em).where('request.id = :id', { id }).getOneOrFail();
+    });
     return toRequestView(updated);
   }
 
@@ -367,20 +371,16 @@ export class LeaveService {
       throw new ForbiddenException('Only the requester or HR can cancel this request');
     }
 
-    const today = toDbDate(localDateString(this.timeZone));
+    const today = localDateString(this.timeZone);
     const cancellable =
-      row.status === LeaveStatus.PENDING ||
-      (row.status === LeaveStatus.APPROVED && row.startDate.getTime() > today.getTime());
+      row.status === LeaveStatus.PENDING || (row.status === LeaveStatus.APPROVED && row.startDate > today);
     if (!cancellable) {
       throw new ConflictException('This request can no longer be cancelled');
     }
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const result = await tx.leaveRequest.updateMany({
-        where: { id, status: row.status },
-        data: { status: LeaveStatus.CANCELLED },
-      });
-      if (result.count !== 1) {
+    const updated = await this.db.transaction(async (em) => {
+      const result = await em.update(LeaveRequest, { id, status: row.status }, { status: LeaveStatus.CANCELLED });
+      if (result.affected !== 1) {
         throw new ConflictException('This request changed while you were cancelling it. Reload and try again.');
       }
       await this.audit.record(
@@ -391,16 +391,16 @@ export class LeaveService {
           ...actorFields(actor),
           changes: { previousStatus: row.status, workingDays: row.workingDays },
         },
-        tx,
+        em,
       );
-      return tx.leaveRequest.findUniqueOrThrow({ where: { id }, include: REQUEST_INCLUDE });
+      return requestQuery(em).where('request.id = :id', { id }).getOneOrFail();
     });
     return toRequestView(updated);
   }
 
   /** Loads a request the caller may view. Returns 404 otherwise, so the record's existence is not revealed. */
-  private async loadVisibleRequest(actor: AuthUser, id: string): Promise<RequestRow> {
-    const row = await this.prisma.leaveRequest.findUnique({ where: { id }, include: REQUEST_INCLUDE });
+  private async loadVisibleRequest(actor: AuthUser, id: string): Promise<LeaveRequest> {
+    const row = await requestQuery(this.db.manager).where('request.id = :id', { id }).getOne();
     const visible =
       row !== null &&
       (await this.authz.can(LeavePolicy, 'viewRequest', actor, {
@@ -415,17 +415,17 @@ export class LeaveService {
 
   /** Approved and pending days per leave type for one employee and year. Rejected and cancelled requests are excluded. */
   private async usageByType(
-    db: Prisma.TransactionClient | PrismaService,
+    manager: EntityManager,
     employeeId: string,
     year: number,
     excludeRequestId?: string,
   ): Promise<Map<string, Usage>> {
-    const rows = await db.leaveRequest.findMany({
+    const rows = await manager.find(LeaveRequest, {
       where: {
         employeeId,
-        status: { in: [LeaveStatus.PENDING, LeaveStatus.APPROVED] },
+        status: In([LeaveStatus.PENDING, LeaveStatus.APPROVED]),
         startDate: yearRange(year),
-        ...(excludeRequestId ? { id: { not: excludeRequestId } } : {}),
+        ...(excludeRequestId ? { id: Not(excludeRequestId) } : {}),
       },
       select: { leaveTypeId: true, status: true, workingDays: true },
     });

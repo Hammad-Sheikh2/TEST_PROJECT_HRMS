@@ -1,18 +1,23 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { AuthorizationService } from '@nestjs/authorization';
-import type { EmployeeStatus, Prisma } from '../generated/prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
+import { Department } from '../database/entities/department.entity';
+import { Designation } from '../database/entities/designation.entity';
+import { Employee } from '../database/entities/employee.entity';
+import { EmployeeStatus } from '../database/entities/enums';
+import { User } from '../database/entities/user.entity';
 import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../auth/auth-user';
-import { employeeScope } from '../common/access';
+import { applyEmployeeScope } from '../common/access';
 import { Page, pageOf, pageWindow } from '../common/pagination';
 import { diffChanges } from '../common/redact';
-import { toDbDate } from '../common/dates';
+import { likeContains, patchRow } from '../common/query';
 import { EmployeePolicy } from './employee.policy';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { ListEmployeesQueryDto } from './dto/list-employees.query';
-import { EmployeeView, employeeInclude, employeeSnapshot, toEmployeeView } from './employee.view';
+import { EmployeeView, employeeQuery, employeeSnapshot, toEmployeeView } from './employee.view';
 
 // Guards the manager-chain walk against corrupted data.
 const MAX_MANAGER_CHAIN = 100;
@@ -20,43 +25,36 @@ const MAX_MANAGER_CHAIN = 100;
 @Injectable()
 export class EmployeesService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DataSource,
+    @InjectRepository(Employee) private readonly employees: Repository<Employee>,
+    @InjectRepository(Department) private readonly departments: Repository<Department>,
+    @InjectRepository(Designation) private readonly designations: Repository<Designation>,
     private readonly audit: AuditService,
     private readonly authz: AuthorizationService,
   ) {}
 
   /** Employees the caller may see: everyone for HR and Admin, otherwise self and direct reports. */
   async list(actor: AuthUser, query: ListEmployeesQueryDto): Promise<Page<EmployeeView>> {
-    const filters: Prisma.EmployeeWhereInput[] = [employeeScope(actor)];
+    const { skip, take } = pageWindow(query);
+    const qb = employeeQuery(this.db.manager).orderBy('employee.employeeNumber', 'ASC').offset(skip).limit(take);
+    applyEmployeeScope(qb, 'employee.id', actor);
 
     const term = query.search?.trim();
     if (term) {
-      filters.push({
-        OR: [
-          { firstName: { contains: term, mode: 'insensitive' } },
-          { lastName: { contains: term, mode: 'insensitive' } },
-          { email: { contains: term, mode: 'insensitive' } },
-        ],
-      });
+      qb.andWhere(
+        '(employee.firstName ILIKE :pattern OR employee.lastName ILIKE :pattern OR employee.email ILIKE :pattern)',
+        { pattern: likeContains(term) },
+      );
     }
     if (query.departmentId) {
-      filters.push({ departmentId: query.departmentId });
+      qb.andWhere('employee.departmentId = :departmentId', { departmentId: query.departmentId });
     }
     if (query.status) {
-      filters.push({ status: query.status });
+      qb.andWhere('employee.status = :status', { status: query.status });
     }
 
-    const where: Prisma.EmployeeWhereInput = { AND: filters };
+    const [rows, total] = await qb.getManyAndCount();
     const includeSensitive = await this.canViewSensitive(actor);
-    const [rows, total] = await this.prisma.$transaction([
-      this.prisma.employee.findMany({
-        where,
-        include: employeeInclude,
-        orderBy: { employeeNumber: 'asc' },
-        ...pageWindow(query),
-      }),
-      this.prisma.employee.count({ where }),
-    ]);
     return pageOf(
       rows.map((row) => toEmployeeView(row, includeSensitive)),
       total,
@@ -66,7 +64,7 @@ export class EmployeesService {
 
   /** One employee, if the caller may view that record. */
   async findVisible(actor: AuthUser, id: string): Promise<EmployeeView> {
-    const row = await this.prisma.employee.findUnique({ where: { id }, include: employeeInclude });
+    const row = await this.loadEmployee(id);
     const allowed =
       row !== null &&
       (await this.authz.can(EmployeePolicy, 'viewRecord', actor, { id: row.id, managerId: row.managerId }));
@@ -80,42 +78,41 @@ export class EmployeesService {
   async create(actor: AuthUser, dto: CreateEmployeeDto): Promise<EmployeeView> {
     await this.assertReferences(dto);
 
-    const row = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.employee.create({
-        data: {
-          firstName: dto.firstName.trim(),
-          lastName: dto.lastName.trim(),
-          email: dto.email.toLowerCase(),
-          phone: dto.phone ?? null,
-          hireDate: toDbDate(dto.hireDate),
-          departmentId: dto.departmentId ?? null,
-          designationId: dto.designationId ?? null,
-          managerId: dto.managerId ?? null,
-          nationalId: dto.nationalId ?? null,
-          bankAccount: dto.bankAccount ?? null,
-          salary: dto.salary ?? null,
-        },
-        include: employeeInclude,
+    const row = await this.db.transaction(async (em) => {
+      const created = await em.save(Employee, {
+        firstName: dto.firstName.trim(),
+        lastName: dto.lastName.trim(),
+        email: dto.email.toLowerCase(),
+        phone: dto.phone ?? null,
+        hireDate: dto.hireDate,
+        departmentId: dto.departmentId ?? null,
+        designationId: dto.designationId ?? null,
+        managerId: dto.managerId ?? null,
+        nationalId: dto.nationalId ?? null,
+        bankAccount: dto.bankAccount ?? null,
+        salary: dto.salary ?? null,
       });
+      // Reload with the summary relations, so the audit snapshot and the response carry the database values
+      const saved = await employeeQuery(em).where('employee.id = :id', { id: created.id }).getOneOrFail();
       await this.audit.record(
         {
           action: 'CREATE',
           entityType: 'Employee',
-          entityId: created.id,
+          entityId: saved.id,
           actorId: actor.id,
           actorUsername: actor.username,
-          changes: employeeSnapshot(created),
+          changes: employeeSnapshot(saved),
         },
-        tx,
+        em,
       );
-      return created;
+      return saved;
     });
 
     return toEmployeeView(row, await this.canViewSensitive(actor));
   }
 
   async update(actor: AuthUser, id: string, dto: UpdateEmployeeDto): Promise<EmployeeView> {
-    const existing = await this.prisma.employee.findUnique({ where: { id }, include: employeeInclude });
+    const existing = await this.loadEmployee(id);
     if (!existing) {
       throw new NotFoundException('Employee not found');
     }
@@ -130,8 +127,9 @@ export class EmployeesService {
       }
     }
 
-    const row = await this.prisma.$transaction(async (tx) => {
-      const updated = await tx.employee.update({ where: { id }, data: this.updateData(dto), include: employeeInclude });
+    const row = await this.db.transaction(async (em) => {
+      await patchRow(em, Employee, id, this.updateData(dto));
+      const updated = await employeeQuery(em).where('employee.id = :id', { id }).getOneOrFail();
       const diff = diffChanges(employeeSnapshot(existing), employeeSnapshot(updated));
       if (diff) {
         await this.audit.record(
@@ -143,7 +141,7 @@ export class EmployeesService {
             actorUsername: actor.username,
             changes: diff,
           },
-          tx,
+          em,
         );
       }
       return updated;
@@ -157,7 +155,7 @@ export class EmployeesService {
    * Records are kept, never deleted, so attendance and leave history stay intact.
    */
   async setStatus(actor: AuthUser, id: string, status: EmployeeStatus): Promise<EmployeeView> {
-    const existing = await this.prisma.employee.findUnique({ where: { id }, select: { id: true, status: true } });
+    const existing = await this.employees.findOne({ where: { id }, select: { id: true, status: true } });
     if (!existing) {
       throw new NotFoundException('Employee not found');
     }
@@ -165,9 +163,9 @@ export class EmployeesService {
       throw new ConflictException(`Employee is already ${status === 'ACTIVE' ? 'active' : 'inactive'}`);
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.employee.update({ where: { id }, data: { status } });
-      await tx.user.updateMany({ where: { employeeId: id }, data: { isActive: status === 'ACTIVE' } });
+    await this.db.transaction(async (em) => {
+      await em.update(Employee, id, { status });
+      await em.update(User, { employeeId: id }, { isActive: status === 'ACTIVE' });
       await this.audit.record(
         {
           action: status === 'ACTIVE' ? 'REACTIVATE' : 'DEACTIVATE',
@@ -177,12 +175,19 @@ export class EmployeesService {
           actorUsername: actor.username,
           changes: { status },
         },
-        tx,
+        em,
       );
     });
 
-    const row = await this.prisma.employee.findUniqueOrThrow({ where: { id }, include: employeeInclude });
+    const row = await this.loadEmployee(id);
+    if (!row) {
+      throw new NotFoundException('Employee not found');
+    }
     return toEmployeeView(row, await this.canViewSensitive(actor));
+  }
+
+  private loadEmployee(id: string) {
+    return employeeQuery(this.db.manager).where('employee.id = :id', { id }).getOne();
   }
 
   private canViewSensitive(actor: AuthUser): Promise<boolean> {
@@ -190,20 +195,20 @@ export class EmployeesService {
   }
 
   /** Builds an update payload from the fields that were sent. An explicit null clears a field. */
-  private updateData(dto: UpdateEmployeeDto): Prisma.EmployeeUncheckedUpdateInput {
-    const data: Prisma.EmployeeUncheckedUpdateInput = {};
-    if (dto.firstName !== undefined) data.firstName = dto.firstName.trim();
-    if (dto.lastName !== undefined) data.lastName = dto.lastName.trim();
-    if (dto.email !== undefined) data.email = dto.email.toLowerCase();
-    if (dto.phone !== undefined) data.phone = dto.phone;
-    if (dto.hireDate !== undefined) data.hireDate = toDbDate(dto.hireDate);
-    if (dto.departmentId !== undefined) data.departmentId = dto.departmentId;
-    if (dto.designationId !== undefined) data.designationId = dto.designationId;
-    if (dto.managerId !== undefined) data.managerId = dto.managerId;
-    if (dto.nationalId !== undefined) data.nationalId = dto.nationalId;
-    if (dto.bankAccount !== undefined) data.bankAccount = dto.bankAccount;
-    if (dto.salary !== undefined) data.salary = dto.salary;
-    return data;
+  private updateData(dto: UpdateEmployeeDto): Partial<Employee> {
+    return {
+      firstName: dto.firstName?.trim(),
+      lastName: dto.lastName?.trim(),
+      email: dto.email?.toLowerCase(),
+      phone: dto.phone,
+      hireDate: dto.hireDate,
+      departmentId: dto.departmentId,
+      designationId: dto.designationId,
+      managerId: dto.managerId,
+      nationalId: dto.nationalId,
+      bankAccount: dto.bankAccount,
+      salary: dto.salary,
+    };
   }
 
   /** Walks up the manager chain from the proposed manager. A loop exists if the chain returns to the employee. */
@@ -216,10 +221,7 @@ export class EmployeesService {
       if (depth >= MAX_MANAGER_CHAIN) {
         return true;
       }
-      const next: { managerId: string | null } | null = await this.prisma.employee.findUnique({
-        where: { id: cursor },
-        select: { managerId: true },
-      });
+      const next = await this.employees.findOne({ where: { id: cursor }, select: { managerId: true } });
       cursor = next?.managerId ?? null;
     }
     return false;
@@ -231,20 +233,14 @@ export class EmployeesService {
     designationId?: string | null;
     managerId?: string | null;
   }): Promise<void> {
-    if (refs.departmentId) {
-      const found = await this.prisma.department.findUnique({ where: { id: refs.departmentId }, select: { id: true } });
-      if (!found) throw new BadRequestException('Department not found');
+    if (refs.departmentId && !(await this.departments.existsBy({ id: refs.departmentId }))) {
+      throw new BadRequestException('Department not found');
     }
-    if (refs.designationId) {
-      const found = await this.prisma.designation.findUnique({
-        where: { id: refs.designationId },
-        select: { id: true },
-      });
-      if (!found) throw new BadRequestException('Designation not found');
+    if (refs.designationId && !(await this.designations.existsBy({ id: refs.designationId }))) {
+      throw new BadRequestException('Designation not found');
     }
-    if (refs.managerId) {
-      const found = await this.prisma.employee.findUnique({ where: { id: refs.managerId }, select: { id: true } });
-      if (!found) throw new BadRequestException('Manager not found');
+    if (refs.managerId && !(await this.employees.existsBy({ id: refs.managerId }))) {
+      throw new BadRequestException('Manager not found');
     }
   }
 }

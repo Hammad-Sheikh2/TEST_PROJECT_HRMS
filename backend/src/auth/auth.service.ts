@@ -1,6 +1,9 @@
 import { BadRequestException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
 import { PasswordHasher, TokenService } from '@nestjs/authentication';
-import { PrismaService } from '../prisma/prisma.service';
+import { DataSource, Repository } from 'typeorm';
+import { Employee } from '../database/entities/employee.entity';
+import { User } from '../database/entities/user.entity';
 import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from './auth-user';
 
@@ -12,7 +15,9 @@ export class AuthService {
   private readonly logger = new Logger(AuthService.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DataSource,
+    @InjectRepository(User) private readonly users: Repository<User>,
+    @InjectRepository(Employee) private readonly employees: Repository<Employee>,
     private readonly hasher: PasswordHasher,
     private readonly tokens: TokenService,
     private readonly audit: AuditService,
@@ -21,8 +26,8 @@ export class AuthService {
   /** Signs in with a username or an email address plus password. */
   async login(identifier: string, password: string) {
     const key = identifier.trim().toLowerCase();
-    const account = await this.prisma.user.findFirst({
-      where: { OR: [{ username: key }, { email: key }] },
+    const account = await this.users.findOne({
+      where: [{ username: key }, { email: key }],
     });
 
     // With no account, verify() still checks a dummy hash, so response time does not reveal whether the account exists.
@@ -34,7 +39,7 @@ export class AuthService {
     }
 
     const { accessToken, expiresIn } = await this.tokens.issue(account.id);
-    await this.prisma.user.update({ where: { id: account.id }, data: { lastLoginAt: new Date() } });
+    await this.users.update(account.id, { lastLoginAt: new Date() });
     await this.audit.record({
       action: 'LOGIN',
       entityType: 'User',
@@ -54,7 +59,7 @@ export class AuthService {
   /** The signed-in account with its linked employee summary. */
   async me(user: AuthUser) {
     const employee = user.employeeId
-      ? await this.prisma.employee.findUnique({
+      ? await this.employees.findOne({
           where: { id: user.employeeId },
           select: { id: true, employeeNumber: true, firstName: true, lastName: true, status: true },
         })
@@ -66,7 +71,7 @@ export class AuthService {
    * Changes the caller's password. Earlier tokens stop working, and a fresh token is returned for this session.
    */
   async changePassword(user: AuthUser, currentPassword: string, newPassword: string) {
-    const account = await this.prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    const account = await this.users.findOneByOrFail({ id: user.id });
     if (!(await this.hasher.verify(currentPassword, account.passwordHash))) {
       throw new UnauthorizedException('Current password is incorrect');
     }
@@ -74,10 +79,10 @@ export class AuthService {
       throw new BadRequestException('The new password must be different from the current one');
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: user.id },
-        data: { passwordHash: await this.hasher.hash(newPassword), passwordChangedAt: new Date() },
+    await this.db.transaction(async (em) => {
+      await em.update(User, user.id, {
+        passwordHash: await this.hasher.hash(newPassword),
+        passwordChangedAt: new Date(),
       });
       await this.audit.record(
         {
@@ -87,7 +92,7 @@ export class AuthService {
           actorId: user.id,
           actorUsername: user.username,
         },
-        tx,
+        em,
       );
     });
 

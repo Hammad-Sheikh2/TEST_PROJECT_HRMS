@@ -20,7 +20,8 @@ if (!databaseName.endsWith('_test')) {
   throw new Error(`Refusing to migrate "${databaseName}": the test database name must end in _test.`);
 }
 
-execSync('npx prisma migrate deploy', {
+// data-source.ts reads DATABASE_URL, which the env below points at the test database
+execSync('npx typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts', {
   stdio: 'inherit',
   env: { ...process.env, DATABASE_URL: testUrl },
 });

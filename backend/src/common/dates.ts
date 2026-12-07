@@ -1,6 +1,7 @@
 /**
  * Calendar helpers.
- * The API uses plain 'YYYY-MM-DD' strings. The database stores them as UTC-midnight dates (@db.Date).
+ * The API, the entities and the database all use plain 'YYYY-MM-DD' strings for calendar dates.
+ * TypeORM reads and writes `date` columns as these strings, so no conversion is needed at the database boundary.
  */
 
 export const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -16,31 +17,30 @@ export function localDateString(timeZone: string, now: Date = new Date()): strin
   }).format(now);
 }
 
-/** Converts 'YYYY-MM-DD' to the UTC-midnight Date that Prisma stores for @db.Date. */
-export function toDbDate(dateOnly: string): Date {
+/** 'YYYY-MM-DD' as a UTC-midnight Date. Used for date arithmetic only. */
+function toUtcDate(dateOnly: string): Date {
   return new Date(`${dateOnly}T00:00:00.000Z`);
 }
 
-/** Converts a stored @db.Date value back to 'YYYY-MM-DD'. */
-export function fromDbDate(date: Date): string {
+function fromUtcDate(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
 /** Adds whole days to a 'YYYY-MM-DD' string. Uses UTC arithmetic, so daylight saving changes do not matter. */
 export function addDays(dateOnly: string, days: number): string {
-  const date = toDbDate(dateOnly);
+  const date = toUtcDate(dateOnly);
   date.setUTCDate(date.getUTCDate() + days);
-  return fromDbDate(date);
+  return fromUtcDate(date);
 }
 
 /** Day of week for a 'YYYY-MM-DD' string: 0 is Sunday, 6 is Saturday. */
 export function dayOfWeek(dateOnly: string): number {
-  return toDbDate(dateOnly).getUTCDay();
+  return toUtcDate(dateOnly).getUTCDay();
 }
 
 /** Whole days from start to end (end minus start). */
 export function daysBetween(start: string, end: string): number {
-  return Math.round((toDbDate(end).getTime() - toDbDate(start).getTime()) / 86_400_000);
+  return Math.round((toUtcDate(end).getTime() - toUtcDate(start).getTime()) / 86_400_000);
 }
 
 /** True when the value is a real calendar date in YYYY-MM-DD form (rejects things like 2026-02-31). */
@@ -48,6 +48,6 @@ export function isValidDateOnly(value: string): boolean {
   if (!DATE_ONLY_PATTERN.test(value)) {
     return false;
   }
-  const date = toDbDate(value);
-  return !Number.isNaN(date.getTime()) && fromDbDate(date) === value;
+  const date = toUtcDate(value);
+  return !Number.isNaN(date.getTime()) && fromUtcDate(date) === value;
 }

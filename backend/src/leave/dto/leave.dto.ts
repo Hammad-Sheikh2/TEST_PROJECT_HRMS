@@ -12,7 +12,7 @@ import {
   Min,
 } from 'class-validator';
 import { Type } from 'class-transformer';
-import { LeaveStatus } from '../../generated/prisma/client';
+import { LeaveStatus } from '../../database/entities/enums';
 import { PaginationQueryDto } from '../../common/pagination';
 import { IsDateOnly } from '../../common/is-date-only.decorator';
 

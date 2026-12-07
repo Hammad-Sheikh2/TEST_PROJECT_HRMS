@@ -1,5 +1,5 @@
 import { IsEnum, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
-import { EmployeeStatus } from '../../generated/prisma/client';
+import { EmployeeStatus } from '../../database/entities/enums';
 import { PaginationQueryDto } from '../../common/pagination';
 
 export class ListEmployeesQueryDto extends PaginationQueryDto {

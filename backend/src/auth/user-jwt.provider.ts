@@ -1,7 +1,9 @@
 import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
 import { AuthenticationRegistry, JwtBearerProvider } from '@nestjs/authentication';
 import type { JwtClaims } from '@nestjs/authentication';
-import { PrismaService } from '../prisma/prisma.service';
+import { Repository } from 'typeorm';
+import { User } from '../database/entities/user.entity';
 import type { AuthUser } from './auth-user';
 
 /**
@@ -11,7 +13,7 @@ import type { AuthUser } from './auth-user';
 @Injectable()
 export class UserJwtProvider extends JwtBearerProvider<AuthUser> {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectRepository(User) private readonly users: Repository<User>,
     registry: AuthenticationRegistry,
   ) {
     super();
@@ -23,7 +25,7 @@ export class UserJwtProvider extends JwtBearerProvider<AuthUser> {
       return null;
     }
 
-    const user = await this.prisma.user.findUnique({ where: { id: claims.sub } });
+    const user = await this.users.findOneBy({ id: claims.sub });
     if (!user || !user.isActive) {
       return null;
     }

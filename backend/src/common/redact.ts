@@ -1,6 +1,6 @@
 /**
  * Field names whose values must never be written to audit logs or responses.
- * Keep this list in step with the sensitive columns in prisma/schema.prisma.
+ * Keep this list in step with the sensitive columns in src/database/entities.
  */
 const SENSITIVE_KEYS = new Set([
   'passwordHash',

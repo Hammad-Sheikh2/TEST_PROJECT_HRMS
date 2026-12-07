@@ -1,9 +1,13 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Between, DataSource, FindOptionsWhere, Repository } from 'typeorm';
+import { Department } from '../database/entities/department.entity';
+import { Designation } from '../database/entities/designation.entity';
+import { Holiday } from '../database/entities/holiday.entity';
 import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../auth/auth-user';
 import { diffChanges } from '../common/redact';
-import { fromDbDate, toDbDate } from '../common/dates';
+import { patchRow } from '../common/query';
 import { CreateDepartmentDto, UpdateDepartmentDto } from './dto/department.dto';
 import { CreateDesignationDto, UpdateDesignationDto } from './dto/designation.dto';
 import { CreateHolidayDto, ListHolidaysQueryDto } from './dto/holiday.dto';
@@ -16,21 +20,22 @@ function actorFields(actor: AuthUser) {
 @Injectable()
 export class OrganizationService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DataSource,
+    @InjectRepository(Department) private readonly departments: Repository<Department>,
+    @InjectRepository(Designation) private readonly designations: Repository<Designation>,
+    @InjectRepository(Holiday) private readonly holidays: Repository<Holiday>,
     private readonly audit: AuditService,
   ) {}
 
   // ---- Departments ----
 
   listDepartments() {
-    return this.prisma.department.findMany({ orderBy: { name: 'asc' } });
+    return this.departments.find({ order: { name: 'ASC' } });
   }
 
   createDepartment(actor: AuthUser, dto: CreateDepartmentDto) {
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.department.create({
-        data: { name: dto.name.trim(), description: dto.description ?? null },
-      });
+    return this.db.transaction(async (em) => {
+      const row = await em.save(Department, { name: dto.name.trim(), description: dto.description ?? null });
       await this.audit.record(
         {
           action: 'CREATE',
@@ -39,22 +44,20 @@ export class OrganizationService {
           ...actorFields(actor),
           changes: { name: row.name },
         },
-        tx,
+        em,
       );
       return row;
     });
   }
 
   async updateDepartment(actor: AuthUser, id: string, dto: UpdateDepartmentDto) {
-    const before = await this.prisma.department.findUnique({ where: { id } });
+    const before = await this.departments.findOneBy({ id });
     if (!before) {
       throw new NotFoundException('Department not found');
     }
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.department.update({
-        where: { id },
-        data: { name: dto.name?.trim(), description: dto.description },
-      });
+    return this.db.transaction(async (em) => {
+      await patchRow(em, Department, id, { name: dto.name?.trim(), description: dto.description });
+      const row = await em.findOneByOrFail(Department, { id });
       const diff = diffChanges(
         { name: before.name, description: before.description },
         { name: row.name, description: row.description },
@@ -62,7 +65,7 @@ export class OrganizationService {
       if (diff) {
         await this.audit.record(
           { action: 'UPDATE', entityType: 'Department', entityId: id, ...actorFields(actor), changes: diff },
-          tx,
+          em,
         );
       }
       return row;
@@ -72,12 +75,12 @@ export class OrganizationService {
   // ---- Designations ----
 
   listDesignations() {
-    return this.prisma.designation.findMany({ orderBy: { title: 'asc' } });
+    return this.designations.find({ order: { title: 'ASC' } });
   }
 
   createDesignation(actor: AuthUser, dto: CreateDesignationDto) {
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.designation.create({ data: { title: dto.title.trim() } });
+    return this.db.transaction(async (em) => {
+      const row = await em.save(Designation, { title: dto.title.trim() });
       await this.audit.record(
         {
           action: 'CREATE',
@@ -86,24 +89,25 @@ export class OrganizationService {
           ...actorFields(actor),
           changes: { title: row.title },
         },
-        tx,
+        em,
       );
       return row;
     });
   }
 
   async updateDesignation(actor: AuthUser, id: string, dto: UpdateDesignationDto) {
-    const before = await this.prisma.designation.findUnique({ where: { id } });
+    const before = await this.designations.findOneBy({ id });
     if (!before) {
       throw new NotFoundException('Designation not found');
     }
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.designation.update({ where: { id }, data: { title: dto.title?.trim() } });
+    return this.db.transaction(async (em) => {
+      await patchRow(em, Designation, id, { title: dto.title?.trim() });
+      const row = await em.findOneByOrFail(Designation, { id });
       const diff = diffChanges({ title: before.title }, { title: row.title });
       if (diff) {
         await this.audit.record(
           { action: 'UPDATE', entityType: 'Designation', entityId: id, ...actorFields(actor), changes: diff },
-          tx,
+          em,
         );
       }
       return row;
@@ -113,20 +117,18 @@ export class OrganizationService {
   // ---- Holidays ----
 
   listHolidays(query: ListHolidaysQueryDto) {
-    const where = query.year
-      ? { date: { gte: toDbDate(`${query.year}-01-01`), lte: toDbDate(`${query.year}-12-31`) } }
+    const where: FindOptionsWhere<Holiday> = query.year
+      ? { date: Between(`${query.year}-01-01`, `${query.year}-12-31`) }
       : {};
-    return this.prisma.holiday.findMany({ where, orderBy: { date: 'asc' } });
+    return this.holidays.find({ where, order: { date: 'ASC' } });
   }
 
   async createHoliday(actor: AuthUser, dto: CreateHolidayDto) {
-    const date = toDbDate(dto.date);
-    const existing = await this.prisma.holiday.findUnique({ where: { date } });
-    if (existing) {
+    if (await this.holidays.existsBy({ date: dto.date })) {
       throw new ConflictException(`A holiday is already set for ${dto.date}`);
     }
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.holiday.create({ data: { date, name: dto.name.trim() } });
+    return this.db.transaction(async (em) => {
+      const row = await em.save(Holiday, { date: dto.date, name: dto.name.trim() });
       await this.audit.record(
         {
           action: 'CREATE',
@@ -135,38 +137,38 @@ export class OrganizationService {
           ...actorFields(actor),
           changes: { date: dto.date, name: row.name },
         },
-        tx,
+        em,
       );
       return row;
     });
   }
 
   async deleteHoliday(actor: AuthUser, id: string): Promise<void> {
-    const row = await this.prisma.holiday.findUnique({ where: { id } });
+    const row = await this.holidays.findOneBy({ id });
     if (!row) {
       throw new NotFoundException('Holiday not found');
     }
-    await this.prisma.$transaction(async (tx) => {
-      await tx.holiday.delete({ where: { id } });
+    await this.db.transaction(async (em) => {
+      await em.delete(Holiday, { id });
       await this.audit.record(
         {
           action: 'DELETE',
           entityType: 'Holiday',
           entityId: id,
           ...actorFields(actor),
-          changes: { date: fromDbDate(row.date), name: row.name },
+          changes: { date: row.date, name: row.name },
         },
-        tx,
+        em,
       );
     });
   }
 
   /** Holiday dates between two days (inclusive), as a set of 'YYYY-MM-DD' strings. Used when counting leave days. */
   async holidayDatesBetween(start: string, end: string): Promise<Set<string>> {
-    const rows = await this.prisma.holiday.findMany({
-      where: { date: { gte: toDbDate(start), lte: toDbDate(end) } },
+    const rows = await this.holidays.find({
+      where: { date: Between(start, end) },
       select: { date: true },
     });
-    return new Set(rows.map((row) => fromDbDate(row.date)));
+    return new Set(rows.map((row) => row.date));
   }
 }

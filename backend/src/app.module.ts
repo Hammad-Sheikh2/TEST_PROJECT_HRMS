@@ -5,8 +5,8 @@ import { AuthenticationModule } from '@nestjs/authentication';
 import type { Duration } from '@nestjs/authentication';
 import { AuthorizationModule } from '@nestjs/authorization';
 import { validateEnv } from './config/env.validation';
-import { PrismaModule } from './prisma/prisma.module';
-import { PrismaExceptionFilter } from './common/prisma-exception.filter';
+import { DatabaseModule } from './database/database.module';
+import { DatabaseExceptionFilter } from './common/database-exception.filter';
 import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
@@ -20,7 +20,7 @@ import { HealthModule } from './health/health.module';
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true, validate: validateEnv }),
-    PrismaModule,
+    DatabaseModule,
     AuditModule,
     // Global guard: every route needs a signed-in user unless marked @Public(). Tokens are short-lived bearer JWTs.
     AuthenticationModule.forRootAsync({
@@ -48,6 +48,6 @@ import { HealthModule } from './health/health.module';
     DashboardModule,
     HealthModule,
   ],
-  providers: [{ provide: APP_FILTER, useClass: PrismaExceptionFilter }],
+  providers: [{ provide: APP_FILTER, useClass: DatabaseExceptionFilter }],
 })
 export class AppModule {}

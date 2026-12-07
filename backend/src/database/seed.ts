@@ -1,21 +1,22 @@
 // Seeds a demo dataset for local development and manual testing.
 // Every person, email address and holiday here is synthetic or a sample. Do not seed real employee data.
 // Safe to run more than once: rows are matched by natural keys and updated in place.
+// Run with: npm run db:seed
 import { PasswordHasher } from '@nestjs/authentication';
-import { PrismaPg } from '@prisma/adapter-pg';
-import { PrismaClient, Role } from '../src/generated/prisma/client';
-
-const databaseUrl = process.env.DATABASE_URL;
-if (!databaseUrl) {
-  throw new Error('DATABASE_URL must be set (see .env.example)');
-}
+import type { DataSource, DeepPartial, FindOptionsWhere, ObjectLiteral, Repository } from 'typeorm';
+import dataSource from './data-source';
+import { Department } from './entities/department.entity';
+import { Designation } from './entities/designation.entity';
+import { Employee } from './entities/employee.entity';
+import { Holiday } from './entities/holiday.entity';
+import { LeaveType } from './entities/leave-type.entity';
+import { Role } from './entities/enums';
+import { User } from './entities/user.entity';
 
 const seedPassword = process.env.SEED_PASSWORD;
 if (!seedPassword || seedPassword.length < 12) {
-  throw new Error('SEED_PASSWORD must be set to at least 12 characters (see .env.example)');
+  throw new Error('SEED_PASSWORD must be set to at least 12 characters (see the README)');
 }
-
-const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
 
 interface DemoPerson {
   username: string;
@@ -131,80 +132,91 @@ const SAMPLE_HOLIDAYS: Array<[string, string]> = [
   ['2027-12-24', 'Christmas Day (observed)'],
 ];
 
-async function main(): Promise<void> {
+/**
+ * Finds the row matching the natural key and updates it, or creates it when missing.
+ */
+async function upsert<T extends ObjectLiteral>(
+  repo: Repository<T>,
+  key: FindOptionsWhere<T>,
+  values: DeepPartial<T>,
+): Promise<T> {
+  const existing = await repo.findOneBy(key);
+  if (existing) {
+    return repo.save(repo.merge(existing, values));
+  }
+  return repo.save(repo.create(Object.assign({}, key, values) as DeepPartial<T>));
+}
+
+async function seed(db: DataSource): Promise<void> {
   const passwordHash = await new PasswordHasher().hash(seedPassword!);
+
+  const departments = db.getRepository(Department);
+  const designations = db.getRepository(Designation);
+  const leaveTypes = db.getRepository(LeaveType);
+  const holidays = db.getRepository(Holiday);
+  const employees = db.getRepository(Employee);
+  const users = db.getRepository(User);
 
   // Reference data first
   for (const name of ['Human Resources', 'Engineering', 'Operations']) {
-    await prisma.department.upsert({ where: { name }, update: {}, create: { name } });
+    await upsert(departments, { name }, { name });
   }
   for (const title of ['HR Generalist', 'Engineering Manager', 'Software Engineer', 'Operations Associate']) {
-    await prisma.designation.upsert({ where: { title }, update: {}, create: { title } });
+    await upsert(designations, { title }, { title });
   }
   for (const [name, annualAllowance] of [
     ['Annual Leave', 15],
     ['Sick Leave', 10],
     ['Unpaid Leave', null],
   ] as const) {
-    await prisma.leaveType.upsert({
-      where: { name },
-      update: { annualAllowance },
-      create: { name, annualAllowance },
-    });
+    await upsert(leaveTypes, { name }, { name, annualAllowance });
   }
   for (const [date, name] of SAMPLE_HOLIDAYS) {
-    const day = new Date(`${date}T00:00:00.000Z`);
-    await prisma.holiday.upsert({ where: { date: day }, update: { name }, create: { date: day, name } });
+    await upsert(holidays, { date }, { date, name });
   }
 
   // Employees and login accounts
   const employeeIdByUsername = new Map<string, string>();
   for (const person of DEMO_PEOPLE) {
-    const department = await prisma.department.findUniqueOrThrow({ where: { name: person.department } });
-    const designation = await prisma.designation.findUniqueOrThrow({ where: { title: person.designation } });
+    const department = await departments.findOneByOrFail({ name: person.department });
+    const designation = await designations.findOneByOrFail({ title: person.designation });
 
-    const employee = await prisma.employee.upsert({
-      where: { email: person.email },
-      update: {
-        firstName: person.firstName,
-        lastName: person.lastName,
-        departmentId: department.id,
-        designationId: designation.id,
-        salary: person.salary,
-      },
-      create: {
-        firstName: person.firstName,
-        lastName: person.lastName,
+    const employee = await upsert(
+      employees,
+      { email: person.email },
+      {
         email: person.email,
-        hireDate: new Date('2024-01-15T00:00:00.000Z'),
+        firstName: person.firstName,
+        lastName: person.lastName,
+        hireDate: '2024-01-15',
         departmentId: department.id,
         designationId: designation.id,
         salary: person.salary,
       },
-    });
+    );
     employeeIdByUsername.set(person.username, employee.id);
 
     if (person.hasLogin) {
-      await prisma.user.upsert({
-        where: { username: person.username },
-        update: { role: person.role, passwordHash, isActive: true, employeeId: employee.id },
-        create: {
+      await upsert(
+        users,
+        { username: person.username },
+        {
           username: person.username,
           email: person.email,
           passwordHash,
           role: person.role,
+          isActive: true,
           employeeId: employee.id,
         },
-      });
+      );
     }
   }
 
   // Reporting lines are set once every employee exists
   for (const person of DEMO_PEOPLE) {
     if (!person.manager) continue;
-    await prisma.employee.update({
-      where: { id: employeeIdByUsername.get(person.username)! },
-      data: { managerId: employeeIdByUsername.get(person.manager)! },
+    await employees.update(employeeIdByUsername.get(person.username)!, {
+      managerId: employeeIdByUsername.get(person.manager)!,
     });
   }
 
@@ -216,9 +228,16 @@ async function main(): Promise<void> {
   console.log('All demo accounts use the password in SEED_PASSWORD (backend/.env).');
 }
 
-main()
-  .catch((error) => {
-    console.error(error);
-    process.exitCode = 1;
-  })
-  .finally(() => prisma.$disconnect());
+async function main(): Promise<void> {
+  await dataSource.initialize();
+  try {
+    await seed(dataSource);
+  } finally {
+    await dataSource.destroy();
+  }
+}
+
+main().catch((error: unknown) => {
+  console.error(error);
+  process.exitCode = 1;
+});
