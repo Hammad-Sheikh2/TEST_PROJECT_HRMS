@@ -1,5 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { getOptionsToken } from '@nestjs/throttler';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { PasswordHasher } from '@nestjs/authentication';
@@ -37,7 +38,11 @@ describe('HRMS API (e2e)', () => {
   const auth = (key: string) => ({ Authorization: `Bearer ${tokens[key]}` });
 
   beforeAll(async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    // Raised limit: this suite signs in many times in a row. The limit itself is tested in login-throttle.e2e-spec.ts
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(getOptionsToken())
+      .useValue({ throttlers: [{ name: 'login', ttl: 60_000, limit: 1000 }] })
+      .compile();
     app = moduleRef.createNestApplication();
     configureApp(app);
     await app.init();
@@ -156,7 +161,9 @@ describe('HRMS API (e2e)', () => {
 
   describe('authentication', () => {
     it('serves the health check without a token', async () => {
-      await request(server()).get('/api/health').expect(200).expect({ status: 'ok', database: 'up' });
+      const res = await request(server()).get('/api/health').expect(200).expect({ status: 'ok', database: 'up' });
+      // helmet is applied: a security header from it must be present
+      expect(res.headers['x-content-type-options']).toBe('nosniff');
     });
 
     it('refuses protected routes without a token', async () => {
