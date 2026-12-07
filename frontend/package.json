@@ -1,0 +1,33 @@
+{
+  "name": "hrms-web",
+  "version": "0.1.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --type-aware src/ vite.config.ts",
+    "format:check": "prettier --check src vite.config.ts index.html"
+  },
+  "keywords": [],
+  "type": "module",
+  "private": "true",
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-router": "7.18.7"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "prettier": "3.10.2",
+    "typescript": "6.0.3",
+    "vite": "8.4.1"
+  }
+}
