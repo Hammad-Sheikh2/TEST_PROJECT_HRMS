@@ -1,0 +1,176 @@
+// Prisma schema for the HRMS.
+// Sensitive fields (nationalId, bankAccount, salary) are restricted by the API and redacted from audit logs.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+  // Extensionless imports work under CommonJS, ts-node and Jest alike
+  importFileExtension = ""
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  ADMIN
+  HR
+  MANAGER
+  EMPLOYEE
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DEACTIVATE
+  REACTIVATE
+  DELETE
+  LOGIN
+  PASSWORD_CHANGE
+  CLOCK_IN
+  CLOCK_OUT
+  CORRECTION
+  APPROVE
+  REJECT
+  CANCEL
+}
+
+// Login account. Linked to at most one employee record.
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  username     String    @unique @db.VarChar(32)
+  email        String    @unique @db.VarChar(254)
+  passwordHash String    @db.VarChar(255)
+  role         Role      @default(EMPLOYEE)
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  // Tokens issued before this moment are rejected, so a password change signs out other sessions
+  passwordChangedAt DateTime?
+  employeeId   String?   @unique @db.Uuid
+  employee     Employee? @relation(fields: [employeeId], references: [id])
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+}
+
+model Department {
+  id          String     @id @default(uuid()) @db.Uuid
+  name        String     @unique @db.VarChar(100)
+  description String?    @db.VarChar(255)
+  employees   Employee[]
+}
+
+model Designation {
+  id        String     @id @default(uuid()) @db.Uuid
+  title     String     @unique @db.VarChar(100)
+  employees Employee[]
+}
+
+model Holiday {
+  id        String   @id @default(uuid()) @db.Uuid
+  date      DateTime @unique @db.Date
+  name      String   @db.VarChar(100)
+  createdAt DateTime @default(now())
+}
+
+model Employee {
+  id             String         @id @default(uuid()) @db.Uuid
+  employeeNumber Int            @unique @default(autoincrement())
+  firstName      String         @db.VarChar(100)
+  lastName       String         @db.VarChar(100)
+  email          String         @unique @db.VarChar(254)
+  phone          String?        @db.VarChar(30)
+  hireDate       DateTime       @db.Date
+  status         EmployeeStatus @default(ACTIVE)
+  departmentId   String?        @db.Uuid
+  department     Department?    @relation(fields: [departmentId], references: [id])
+  designationId  String?        @db.Uuid
+  designation    Designation?   @relation(fields: [designationId], references: [id])
+  managerId      String?        @db.Uuid
+  manager        Employee?      @relation("ManagerReports", fields: [managerId], references: [id])
+  directReports  Employee[]     @relation("ManagerReports")
+  // Sensitive: returned only to ADMIN and HR
+  nationalId     String?        @db.VarChar(64)
+  bankAccount    String?        @db.VarChar(64)
+  salary         Decimal?       @db.Decimal(12, 2)
+  user           User?
+  attendance     AttendanceRecord[]
+  leaveRequests  LeaveRequest[]
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+}
+
+// One row per employee per work day. Times are stored as timestamps; the work date is the local date in APP_TIMEZONE.
+model AttendanceRecord {
+  id             String    @id @default(uuid()) @db.Uuid
+  employeeId     String    @db.Uuid
+  employee       Employee  @relation(fields: [employeeId], references: [id])
+  workDate       DateTime  @db.Date
+  clockIn        DateTime?
+  clockOut       DateTime?
+  workedMinutes  Int?
+  isCorrected    Boolean   @default(false)
+  correctionNote String?   @db.VarChar(500)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([employeeId, workDate])
+}
+
+// annualAllowance null means the type has no cap (for example, unpaid leave).
+model LeaveType {
+  id              String         @id @default(uuid()) @db.Uuid
+  name            String         @unique @db.VarChar(60)
+  annualAllowance Int?
+  isActive        Boolean        @default(true)
+  requests        LeaveRequest[]
+}
+
+// Balances are derived from approved and pending requests, so they cannot drift out of sync.
+model LeaveRequest {
+  id           String      @id @default(uuid()) @db.Uuid
+  employeeId   String      @db.Uuid
+  employee     Employee    @relation(fields: [employeeId], references: [id])
+  leaveTypeId  String      @db.Uuid
+  leaveType    LeaveType   @relation(fields: [leaveTypeId], references: [id])
+  startDate    DateTime    @db.Date
+  endDate      DateTime    @db.Date
+  workingDays  Int
+  reason       String?     @db.VarChar(500)
+  status       LeaveStatus @default(PENDING)
+  decidedById  String?     @db.Uuid
+  decidedAt    DateTime?
+  decisionNote String?     @db.VarChar(500)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  @@index([employeeId, status])
+  @@index([status])
+}
+
+// Append-only record of changes. actorUsername is a snapshot so history stays readable.
+model AuditLog {
+  id            String      @id @default(uuid()) @db.Uuid
+  action        AuditAction
+  entityType    String      @db.VarChar(60)
+  entityId      String      @db.VarChar(64)
+  actorId       String?     @db.Uuid
+  actorUsername String?     @db.VarChar(32)
+  changes       Json?
+  createdAt     DateTime    @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
